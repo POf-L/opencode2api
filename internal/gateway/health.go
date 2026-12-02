@@ -296,6 +296,12 @@ func (g *Gateway) handleModels(w http.ResponseWriter, _ *http.Request) {
 		}
 		data = append(data, entry)
 	}
+	// The zen/ prefix mirrors each listed Zen model so a client can select
+	// the channel explicitly; the unprefixed entries above stay for
+	// compatibility, and the kilo/ block below does the same for Kilo.
+	for _, route := range routes {
+		data = append(data, map[string]any{"id": zenModelPrefix + route.ID, "object": "model", "created": now, "owned_by": "zen"})
+	}
 	for _, group := range g.rotation.Snapshot().Groups {
 		if !g.goAvailable() {
 			continue
@@ -311,6 +317,14 @@ func (g *Gateway) handleModels(w http.ResponseWriter, _ *http.Request) {
 			continue
 		}
 		data = append(data, map[string]any{"id": group.Alias, "object": "model", "created": now, "owned_by": "opencode-go-rotation"})
+	}
+	// The Kilo channel appends its free models under the kilo/ prefix so a
+	// client can pick one by name; the channel is manual-select only and its
+	// models never enter a rotation order.
+	if ids := g.kilo.exposedModelIDs(); len(ids) > 0 {
+		for _, id := range ids {
+			data = append(data, map[string]any{"id": id, "object": "model", "created": now, "owned_by": "kilo"})
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }

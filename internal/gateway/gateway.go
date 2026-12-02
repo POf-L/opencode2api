@@ -95,6 +95,13 @@ type Gateway struct {
 	// freeTierBlock is how long an exit the free tier flagged stays out of the
 	// anonymous cursor. Zero uses freeTierBlockTTL.
 	freeTierBlock time.Duration
+	// exitRotation, when non-nil, is the pool controller asked to replace the
+	// exit behind a proxy transport after an exit-scoped rejection. Nil leaves
+	// such rejections to the per-transport cooldowns.
+	exitRotation *exitRotator
+	// kilo, when non-nil, serves models whose ID carries the kilo/ prefix
+	// through the Kilo AI gateway channel.
+	kilo *kiloLane
 	// refreshMu prevents overlapping catalog refreshes across concurrent or scheduled callers.
 	refreshMu              sync.Mutex
 	resolveGoOAuth         func(context.Context) (*oauth.Connection, error)
@@ -157,6 +164,16 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 		monitor:        monitor,
 		attemptTimeout: attemptDeadline(cfg),
 		freeTierBlock:  time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second,
+		exitRotation:   newExitRotator(cfg.ExitRotation),
+	}
+	gateway.kilo = newKiloLane(cfg, logger, transports)
+	if gateway.kilo != nil {
+		// The lane rotates and health-checks the same egress the rest of the
+		// gateway uses, so a Kilo rejection or a dead route is answered exactly
+		// as the zen lanes answer it: rotate the exit, or move to the next
+		// configured route and come back once this one answers again.
+		gateway.kilo.rotateExit = gateway.rotateExit
+		gateway.kilo.proxyResult = gateway.syncProxyResult
 	}
 	gateway.restoreOAuthCatalog()
 	return gateway, nil
@@ -268,6 +285,11 @@ func requestShapeFrom(ctx context.Context) requestShape {
 	return requestShape{}
 }
 
+// zenModelPrefix marks a model served through the Zen channel; the gateway
+// strips the prefix and routes the bare id through the normal catalog, so
+// zen/<id> is an explicit-channel alias for <id>.
+const zenModelPrefix = "zen/"
+
 func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), requestShapeContextKey{}, &requestShape{}))
@@ -299,6 +321,24 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 		if id := g.rotation.GroupID(model); id != "" {
 			g.handleRotation(w, r, external, payload, id, model)
 			return
+		}
+		if strings.HasPrefix(model, kiloModelPrefix) {
+			if g.kilo == nil {
+				wire.WriteError(w, external, http.StatusNotFound, fmt.Sprintf("model %q was not found: the kilo channel is not enabled", model), "model_not_found", "model")
+				return
+			}
+			g.kilo.handle(w, r, external, payload, model)
+			return
+		}
+		// The zen/ prefix selects the Zen channel explicitly; the gateway strips
+		// it and routes the bare id through the normal catalog, mirroring the
+		// kilo/ handling above. The unprefixed ids keep working unchanged.
+		if bare, ok := strings.CutPrefix(model, zenModelPrefix); ok {
+			model = bare
+			payload["model"] = bare
+			if meta != nil {
+				meta.Model = model
+			}
 		}
 		oauthModel := false
 		for _, connection := range []*oauth.Connection{g.cfg.GoOAuth, g.cfg.ZenOAuth} {

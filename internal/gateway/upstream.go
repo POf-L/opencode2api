@@ -488,6 +488,12 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 	}
 	proxies := 0
 	attempts := 0
+	// rotations bounds how many exits one request asks the controller for: a
+	// 429 is normally scoped to the egress address, so every retry deserves a
+	// fresh one, up to the request's own attempt budget. Exceeding that budget
+	// would only spend pool exits on a limit that follows the account.
+	rotationBudget := max(g.cfg.Retry.MaxAttempts-1, 1)
+	rotations := 0
 	rawBody := bodies[config.TierZen]
 	if len(rawBody) == 0 {
 		return nil, errors.New("no prepared Zen request body"), 0
@@ -529,6 +535,7 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 			break
 		}
 		proxies++
+		rotated := false
 		var nodeResp *http.Response
 		var nodeErr error
 		for index, baseURL := range upstreams {
@@ -586,6 +593,19 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 				// exit and move on to another one instead of adding attempts
 				// that only lengthen the penalty. The body is restored, so the
 				// caller still forwards the upstream error.
+				if rotations < rotationBudget && g.rotateExit(ctx, node.proxy, resp.StatusCode, true) {
+					rotations++
+					// The controller replaced the address that answered, so the
+					// block no longer describes this transport and one more
+					// attempt may pass through it.
+					rotated = true
+					lastErr = errFreeTierIPBlocked
+					if limit < g.cfg.Retry.MaxAttempts {
+						limit++
+					}
+					g.logger.Warn("free tier blocked the egress IP; rotated the exit", "component", "upstream", "event", "free_tier_ip_blocked_rotated", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "proxy", config.RedactURL(node.proxy.name))
+					break
+				}
 				node.proxy.markBlocked(time.Now().Add(g.freeTierBlockTTL()))
 				lastErr = errFreeTierIPBlocked
 				blocked = true
@@ -600,6 +620,15 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 				break
 			} else {
 				g.logger.Debug("anonymous upstream returned an error response; trying the next upstream or proxy", "component", "upstream", "event", "anonymous_attempt_response_failed", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", config.RedactURL(node.proxy.name), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
+				// A 429 is scoped to the exit, so a pool controller can move the
+				// address and make the retry worth sending.
+				if rotations < rotationBudget && g.rotateExit(ctx, node.proxy, resp.StatusCode, false) {
+					rotations++
+					rotated = true
+					if limit < g.cfg.Retry.MaxAttempts {
+						limit++
+					}
+				}
 			}
 			if index+1 < len(upstreams) && !node.proxy.healthy.Load() {
 				break
@@ -616,7 +645,17 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 		if ctx.Err() != nil {
 			break
 		}
-		g.observeAnonymousResult(ctx, node, nodeResp, nodeErr)
+		if rotated {
+			// A fresh address now sits behind this transport, so it may serve the
+			// retry: point the walk at it again, because the per-node bookkeeping
+			// the previous pass used would otherwise end the walk. NoteNeutral
+			// also releases the half-open probe this attempt may have won.
+			rotated = false
+			cursor = g.anonymous.CursorForProxy(node.proxy)
+			g.anonymous.NoteNeutral()
+		} else {
+			g.observeAnonymousResult(ctx, node, nodeResp, nodeErr)
+		}
 		if g.anonymous.Open() {
 			// This attempt tripped the breaker (or another request did):
 			// continuing the walk would keep probing a lane that is now
@@ -1149,6 +1188,12 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 		if isNonRetryableClientResponse(resp, err) {
 			g.logger.Debug("upstream rejected a non-retryable request", "component", "upstream", "event", "attempt_rejected", "request_id", ids.Request, "attempt", attempts, "tier", route.Tier, "key_id", keyID, "status", resp.StatusCode, "proxy", proxyLabel, "duration_ms", attemptDuration.Milliseconds())
 			return resp, nil, attempts
+		}
+		if !attemptUseWARP && proxy != nil && upstreamStatus(resp) == http.StatusTooManyRequests {
+			// Even on a keyed tier a 429 on the free lanes is scoped to the
+			// exit, so the controller's switch makes the next key attempt land
+			// on a usable address.
+			g.rotateExit(ctx, proxy, http.StatusTooManyRequests, false)
 		}
 		if useWARP && errors.Is(err, errWARPUnavailable) {
 			// No exit at all: another key would only wait on the same pool.

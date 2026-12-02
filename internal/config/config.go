@@ -41,6 +41,7 @@ type Config struct {
 	Proxies           []string                     `json:"proxies"`
 	ProxyFile         string                       `json:"proxyfile"`
 	ProxyBindings     map[string]string            `json:"proxy_bindings,omitempty"`
+	ExitRotation      *ExitRotationConfig          `json:"exit_rotation,omitempty"`
 	Upstream          UpstreamConfig               `json:"upstream"`
 	Retry             RetryConfig                  `json:"retry"`
 	Models            ModelsConfig                 `json:"models"`
@@ -49,8 +50,86 @@ type Config struct {
 	WebUI             WebUIConfig                  `json:"webui"`
 	Prefer            Tier                         `json:"prefer"`
 	Reasoning         ReasoningConfig              `json:"reasoning"`
+	// Kilo, when configured and enabled, serves kilo/-prefixed models through
+	// the Kilo AI gateway channel; nil or disabled keeps the channel absent.
+	Kilo *KiloConfig `json:"kilo,omitempty"`
 
 	effectiveProxies []string
+}
+
+// ExitRotationConfig asks an external proxy-pool controller to move the egress
+// behind a proxy transport to another exit when the upstream answers a
+// rejection that is scoped to the exit rather than to the request, key, or
+// session: an HTTP 429 free-usage limit, or the free tier's IP-abuse 403.
+//
+// The gateway cannot rotate such an exit itself, because a proxy entry is one
+// address from its point of view; a pool controller (urpool's /report-429 is
+// the reference implementation) owns the exits behind that address. A call is
+// made only after MinHits rejections inside WindowSeconds and never twice
+// inside DebounceSeconds, mirroring the controller's own expectations: a single
+// 429 can be a burst limit rather than an exhausted exit, and a false report
+// cools a healthy exit for hours.
+type ExitRotationConfig struct {
+	// URL is one controller endpoint, called with an empty JSON body. URLs adds
+	// further endpoints called on the same trigger, so a deployment can rotate
+	// both an exit pool (urpool /report-429) and a standalone proxy session
+	// (the shifter daemon's /refresh-egress) without chaining controllers.
+	URL             string   `json:"url"`
+	URLs            []string `json:"urls,omitempty"`
+	MinHits         int      `json:"min_hits,omitempty"`
+	WindowSeconds   int      `json:"window_seconds,omitempty"`
+	DebounceSeconds int      `json:"debounce_seconds,omitempty"`
+	// RotateOnIPBlock also rotates after a free-tier IP-abuse 403, which is
+	// equally scoped to the exit address. Defaults to true.
+	RotateOnIPBlock *bool `json:"rotate_on_ip_block,omitempty"`
+}
+
+// Normalize fills the defaults and validates the endpoint and the windows.
+func (r *ExitRotationConfig) Normalize() error {
+	endpoints := append([]string(nil), r.URLs...)
+	if r.URL != "" {
+		endpoints = append([]string{r.URL}, endpoints...)
+	}
+	trimmed := endpoints[:0]
+	for _, endpoint := range endpoints {
+		endpoint = strings.TrimSpace(endpoint)
+		if endpoint == "" {
+			continue
+		}
+		parsed, err := url.Parse(endpoint)
+		if err != nil || parsed.Host == "" || (strings.ToLower(parsed.Scheme) != "http" && strings.ToLower(parsed.Scheme) != "https") {
+			return errors.New("exit_rotation endpoints must be http or https URLs")
+		}
+		trimmed = append(trimmed, endpoint)
+	}
+	if len(trimmed) == 0 {
+		return errors.New("exit_rotation needs at least one url")
+	}
+	r.URLs = trimmed
+	r.URL = trimmed[0]
+	if r.MinHits == 0 {
+		r.MinHits = 2
+	}
+	if r.MinHits < 1 || r.MinHits > 10 {
+		return errors.New("exit_rotation.min_hits must be between 1 and 10")
+	}
+	if r.WindowSeconds == 0 {
+		r.WindowSeconds = 30
+	}
+	if r.WindowSeconds < 1 || r.WindowSeconds > 600 {
+		return errors.New("exit_rotation.window_seconds must be between 1 and 600")
+	}
+	if r.DebounceSeconds == 0 {
+		r.DebounceSeconds = 15
+	}
+	if r.DebounceSeconds < 0 || r.DebounceSeconds > 600 {
+		return errors.New("exit_rotation.debounce_seconds must be between 0 and 600")
+	}
+	if r.RotateOnIPBlock == nil {
+		enabled := true
+		r.RotateOnIPBlock = &enabled
+	}
+	return nil
 }
 
 // ReasoningConfig forces a thinking level for requests that do not state one.
@@ -521,6 +600,21 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := normalizeProxyBindings(&cfg); err != nil {
 		return Config{}, err
 	}
+	if cfg.ExitRotation != nil {
+		rotation := *cfg.ExitRotation
+		rotation.URLs = append([]string(nil), cfg.ExitRotation.URLs...)
+		if err := rotation.Normalize(); err != nil {
+			return Config{}, err
+		}
+		cfg.ExitRotation = &rotation
+	}
+	if cfg.Kilo != nil {
+		kilo := cfg.Kilo.Clone()
+		if err := kilo.Normalize(); err != nil {
+			return Config{}, err
+		}
+		cfg.Kilo = kilo
+	}
 	return cfg, nil
 }
 
@@ -661,6 +755,17 @@ func Clone(cfg Config) Config {
 			bindings[k] = v
 		}
 		cfg.ProxyBindings = bindings
+	}
+	if cfg.ExitRotation != nil {
+		rotation := *cfg.ExitRotation
+		if cfg.ExitRotation.RotateOnIPBlock != nil {
+			enabled := *cfg.ExitRotation.RotateOnIPBlock
+			rotation.RotateOnIPBlock = &enabled
+		}
+		cfg.ExitRotation = &rotation
+	}
+	if cfg.Kilo != nil {
+		cfg.Kilo = cfg.Kilo.Clone()
 	}
 	return cfg
 }
