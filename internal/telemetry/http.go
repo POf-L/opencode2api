@@ -51,6 +51,7 @@ type RequestMeta struct {
 	UsageReported  bool
 	AttemptOutcome string
 	Outcome        string
+	StreamError    string
 }
 
 // PlaygroundServerKey buckets admin Playground traffic, which authenticates
@@ -142,17 +143,23 @@ func Middleware(monitor *Metrics, logger *slog.Logger, next http.Handler) http.H
 			if outcome == "" {
 				outcome = requestOutcome(status, meta.Channel)
 			}
-			if meta.Channel != "" {
-				logger.Info("request routed", "component", "http", "event", "request_routed", "method", r.Method,
-					"path", r.URL.Path, "status", status, "duration_ms", duration.Milliseconds(), "request_id", meta.Request,
-					"model", meta.Model, "model_alias", meta.ModelAlias, "session", meta.Session, "server_key_id", meta.ServerKeyID, "tier", meta.Tier, "key_id", meta.KeyID,
-					"channel", meta.Channel, "anonymous", meta.Anonymous, "attempts", meta.Attempts, "legs", strings.Join(meta.Legs, " "), "stream", meta.Stream, "outcome", outcome,
-					"stop", meta.Stop, "in", meta.Usage.Input, "out", meta.Usage.Output, "reasoning_tokens", meta.Usage.Reasoning, "cached", meta.Usage.Cached, "tail", meta.Tail)
-			}
-			logger.Debug("request completed", "component", "http", "event", "request_complete", "method", r.Method,
+			logArgs := []any{
+				"component", "http", "event", "request_complete", "method", r.Method,
 				"path", r.URL.Path, "status", status, "duration_ms", duration.Milliseconds(), "bytes", writer.bytes,
-				"request_id", meta.Request, "model", meta.Model, "model_alias", meta.ModelAlias, "tier", meta.Tier, "key_id", meta.KeyID,
-				"channel", meta.Channel, "anonymous", meta.Anonymous, "attempts", meta.Attempts, "stream", meta.Stream, "outcome", outcome)
+				"request_id", meta.Request, "model", meta.Model, "model_alias", meta.ModelAlias, "session", meta.Session, "server_key_id", meta.ServerKeyID,
+				"tier", meta.Tier, "key_id", meta.KeyID, "channel", meta.Channel, "anonymous", meta.Anonymous, "proxy", meta.Proxy,
+				"attempts", meta.Attempts, "legs", strings.Join(meta.Legs, " "), "stream", meta.Stream, "outcome", outcome,
+				"stop", meta.Stop, "in", meta.Usage.Input, "out", meta.Usage.Output, "reasoning_tokens", meta.Usage.Reasoning, "cached", meta.Usage.Cached, "tail", meta.Tail,
+			}
+			if meta.StreamError != "" {
+				logArgs = append(logArgs, "stream_error", meta.StreamError)
+			}
+			if meta.Channel != "" {
+				logArgs[3] = "request_routed"
+				logger.Info("request routed", logArgs...)
+			}
+			logArgs[3] = "request_complete"
+			logger.Debug("request completed", logArgs...)
 		}()
 		next.ServeHTTP(writer, r)
 	})

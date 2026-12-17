@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md)
 
-A Go gateway for OpenCode Zen and Zen Go. Clients use OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages; the gateway selects an available upstream and converts the request and response when the native protocol differs. System One decisions have a separate pass-through endpoint.
+A Go gateway for OpenCode Zen and Zen Go, with optional Kilo (`kilo/` model) channel support. Clients use OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages; the gateway selects an available upstream and converts the request and response when the native protocol differs. System One decisions have a separate pass-through endpoint.
 
 The executable embeds the management WebUI. Running it requires neither Node.js nor a database. Model discovery, inference, OAuth, and optional WARP still require access to their upstream services.
 
@@ -167,6 +167,8 @@ The gateway does not implement embeddings, file uploads, image generation, or Re
 
 Discovery combines upstream model lists with the OpenCode capability and price catalog at `https://models.opencode.ai/api.json`. It tracks native protocols per tier and exposes available context/token limits, prices, `native_protocol`, `supported_endpoints`, and reasoning metadata through `/v1/models`. Price/deprecation metadata refreshes every 24 hours; failed refreshes retain existing data. Prices are metadata, not a billing estimate or account balance.
 
+Model IDs are routed by name. A bare ID uses the normal Zen/Go catalog resolution; `zen/<id>` is an explicit Zen-channel alias (the gateway strips the prefix and routes the bare ID normally). `/v1/models` also mirrors each available Zen model as `zen/<id>` (`owned_by: "zen"`). `kilo/<id>` selects the optional Kilo channel (manual-select only; see below) and, when Kilo exposure is enabled, appears in `/v1/models` as `owned_by: "kilo"`. Unprefixed IDs keep working unchanged.
+
 Models explicitly marked `deprecated` by the capability catalog are excluded from capability discovery, and supplemental documentation cannot restore them on the same tier. Unknown model names return 404, known but no-longer-servable models return 410, and only explicitly unsupported SDK protocols return the 400 unsupported-protocol error. An explicit protocol override remains an operator routing choice.
 
 With manual keys, eligible free models can first use the anonymous lane when explicitly enabled, then the available keyed tiers in `prefer` order. Without anonymous access they use configured keys. Free eligibility comes from a case-insensitive `free` in the model ID or non-deprecated metadata with zero input and output cost; eligibility does not guarantee acceptance upstream. Paid models require an appropriate authenticated route. `models.free_only` also filters members of rotation groups.
@@ -176,6 +178,29 @@ Model aliases only change client-facing names. For example, `"models": {"strip_f
 Alias names and targets must be nonempty and must not use a rotation group alias. Alias chains and names that shadow another configured or known upstream ID are rejected when the configuration is validated. Automatic names never shadow upstream IDs, explicit aliases or rotation group aliases. If a later catalog refresh introduces an upstream ID that conflicts with a saved alias, the upstream ID takes priority and that conflicting alias is no longer published; rename the alias before applying the configuration again. Automatic aliases are available only after their target is discovered and routable.
 
 OAuth routes follow separate rules: the selected OAuth tier owns the request, uses only its confirmed routes, and does not fall back to anonymous traffic, manual keys, or another tier after failure. Selecting Go OAuth never triggers a PAYG request on authorization failure, quota exhaustion, or 429. When both tiers serve a model, explicitly choosing `prefer: "zen"` permits the connected Zen PAYG route.
+
+### Kilo channel (optional)
+
+The optional top-level `kilo` block enables a separate Kilo upstream for models requested as `kilo/<id>`. This lane is manual-select only: Zen requests do not fall back to Kilo, model names are not remapped through `model_map`, and there is no local `budget_per_hour` quota enforcement (Kilo's own per-egress limits apply).
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `kilo.enabled` | `false` | Enable the Kilo channel. |
+| `kilo.base_url` | `https://ai-gateway.kilo.ai/api/v1` | Kilo API base URL (`http`/`https`). |
+| `kilo.api_key` | empty | Optional bearer token. Empty means anonymous Kilo access. |
+| `kilo.expose_models` | `true` | List available Kilo models in `/v1/models` as `kilo/<id>`. |
+| `kilo.pool_file` | empty | Optional urpool-style `pool.json` path; healthy proxy entries become per-egress exits. |
+| `kilo.pool_refresh_seconds` | `15` | Reuse interval for a pool-file read. |
+| `kilo.exit_cooldown_seconds` | `60` | Cooldown for a pool exit after a 429 or transport failure. |
+| `kilo.pool_endpoints` | `[]` | Extra proxy URLs added to the same balanced pool. |
+| `kilo.pool_cooled_status` | `false` | Treat a pool entry cooled only for a Zen `429` as usable for Kilo. |
+| `kilo.pool_port_range` | empty | Localhost port or range scan (e.g. `18090-18099`) for tunnel daemons exposing `/health`. |
+| `kilo.report_429_url` | empty | Optional controller endpoint (e.g. urpool `/report-429`) notified when a pool exit hits rate limits. |
+| `kilo.fallback` | `false` | Parsed/persisted only; not consumed (no automatic Zen-to-Kilo fallback). |
+| `kilo.model_map` | `{}` | Parsed/persisted only; not consumed (no automatic model remap). |
+| `kilo.budget_per_hour` | `180` | Parsed/persisted only; not used as a local quota limiter. |
+
+When enabled, the gateway refreshes Kilo free-model metadata from Kilo `GET /models` (models marked `isFree`) and falls back to a built-in static free-model list when no dynamic snapshot is available. Without a pool, the lane uses the gateway's configured proxy transports; with a pool, it balances across exits and can rotate/report limited exits. Kilo Chat streams can also use the configured stream-resume settings.
 
 ### Timeouts, proxies, and affinity
 
@@ -199,9 +224,13 @@ OAuth routes follow separate rules: the selected OAuth tier owns the request, us
 
 Stream continuation is off by default and is not a resumable upstream protocol: it sends a new anonymous request containing the delivered partial answer and a continuation instruction. It preserves downstream response IDs and public model aliases, trims only a small exact text overlap, and cannot guarantee identical wording or perfect deduplication. Reported token usage is summed across all segments, including repeated prompt input. Keyed, cross-protocol, non-streaming, diagnostic, multi-choice, and non-text streams are not continued; resumed tool calls are delivered unchanged and disable further continuation. Validated SSE framing and generic error redaction remain active for every segment.
 
+The Kilo channel (`kilo/` models) reads `retry.timeout_seconds` as a silence window rather than a reply budget: an attempt is cancelled only when the upstream produces nothing for that long, so a stream that keeps emitting output runs until it finishes. Silence is answered with 504 `upstream_timeout` and is not treated as a route failure.
+
 `proxies` accepts `direct` (dual stack), `direct4` (IPv4 only), `direct6` (IPv6 only), HTTP, HTTPS, SOCKS5, and SOCKS5H URLs. Dual stack uses the normal Go address selection and Happy Eyeballs behavior, not alternating IPv4/IPv6 requests. Single-family direct routes never fall back to the other family. `proxyfile` adds one route per nonempty line, relative to the configuration directory; entries are deduplicated and an empty resolved list still means dual-stack `direct`. Line comments start with `#`, `;`, or `//` at the beginning or after whitespace. Credentials embedded in proxy URLs are secrets.
 
 Mark a provider-managed rotating endpoint with `pool+https://proxy.example:8443` or `https://proxy.example:8443#pool`. Each attempt then opens a fresh connection without keep-alive/HTTP/2 reuse; these entries do not use static-node cooldown or health eviction. The provider must actually rotate its exits. Static proxies retain connection reuse, health tracking, and key bindings. `proxy_bindings` can pin a key fingerprint to a configured proxy.
+
+Optional top-level `exit_rotation` can ask an external controller to rotate the egress behind a proxy after exit-scoped rejections (rate limits / free-tier IP-block cases). Fields: `url`/`urls` (controller endpoints, `http`/`https`), `min_hits` (default `2`), `window_seconds` (default `30`), `debounce_seconds` (default `15`), `rotate_on_ip_block` (default `true`). This is for pool/controller-managed exits; it does not make static proxies self-rotating.
 
 `keys_direct: true` pins unbound manual Zen/Go keys to dual-stack `direct`, including model discovery and active probes, without failover to proxies or WARP. Explicit `proxy_bindings` take priority, including `direct4`/`direct6` bindings. The default is `false`. If needed, a key-only direct transport is created at runtime without changing `proxies` or copying `proxyfile` entries into the saved file. This injected route is never added to anonymous or automatic OAuth routing; explicitly configured direct routes remain available to them. OAuth connections retain their own routing policy. This setting does not disable anonymous-first routing for free models; disable `anonymous` separately if all inference must use keys.
 

@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md)
 
-Gateway Go per OpenCode Zen e Zen Go. I client usano OpenAI Chat Completions, OpenAI Responses o Anthropic Messages; il gateway sceglie un upstream disponibile e converte richieste e risposte quando il protocollo nativo è diverso. Le decisioni System One hanno un endpoint di inoltro dedicato.
+Gateway Go per OpenCode Zen e Zen Go, con supporto opzionale del canale Kilo (modelli `kilo/`). I client usano OpenAI Chat Completions, OpenAI Responses o Anthropic Messages; il gateway sceglie un upstream disponibile e converte richieste e risposte quando il protocollo nativo è diverso. Le decisioni System One hanno un endpoint di inoltro dedicato.
 
 La WebUI di gestione è inclusa nell'eseguibile: per eseguirlo non servono Node.js né un database. Rilevamento dei modelli, inferenza, OAuth e WARP opzionale richiedono comunque l'accesso ai rispettivi servizi upstream.
 
@@ -163,9 +163,34 @@ Parti da [config.example.json](config.example.json). Il file ammette commenti `/
 
 Il rilevamento combina gli elenchi upstream con capacità e prezzi OpenCode da `https://models.opencode.ai/api.json`. I protocolli nativi sono distinti per tier. `/v1/models` espone i limiti noti di contesto/token, prezzi, `native_protocol`, `supported_endpoints` e metadati del ragionamento. Prezzi e deprecazioni vengono aggiornati ogni 24 ore; gli errori conservano i dati precedenti. I prezzi non sono un saldo né una stima della fattura.
 
+Il routing segue il nome del modello: un ID semplice usa la normale risoluzione del catalogo Zen/Go; `zen/<id>` è un alias esplicito del canale Zen (il gateway rimuove il prefisso e instrada l'ID semplice). `/v1/models` rispecchia anche ogni modello Zen disponibile come `zen/<id>` (`owned_by: "zen"`). `kilo/<id>` seleziona il canale Kilo opzionale (solo selezione manuale; vedi sotto) e, quando l'esposizione Kilo è abilitata, compare in `/v1/models` con `owned_by: "kilo"`. Gli ID senza prefisso continuano a funzionare.
+
 Con chiavi manuali, i modelli gratuiti idonei possono usare prima la corsia anonima, se abilitata esplicitamente, poi i tier con chiave nell'ordine `prefer`. Con accesso anonimo disabilitato usano le chiavi configurate. Sono gratuiti gli ID che contengono `free` senza distinzione di maiuscole, oppure i modelli non deprecati con costo di input/output zero nei metadati; l'idoneità non garantisce l'accettazione upstream. I modelli a pagamento richiedono una rotta autenticata appropriata. `models.free_only` filtra anche i gruppi di rotazione.
 
 OAuth ha regole separate: una richiesta che seleziona un tier OAuth usa soltanto le sue rotte confermate, senza ripiego su anonimo, chiavi manuali o altri tier dopo un errore. Go OAuth non attiva PAYG quando falliscono autorizzazione, quota o richieste con 429. Se entrambi i tier servono un modello, scegliere esplicitamente `prefer: "zen"` consente l'uso della connessione Zen PAYG.
+
+### Canale Kilo (opzionale)
+
+Il blocco top-level `kilo` abilita un upstream Kilo separato per i modelli richiesti come `kilo/<id>`. Questa corsia è solo manuale: le richieste Zen non fanno fallback su Kilo, i nomi modello non vengono rimappati tramite `model_map` e non c'è quota locale `budget_per_hour` (valgono i limiti Kilo per IP di uscita).
+
+| Campo | Predefinito | Significato |
+| --- | --- | --- |
+| `kilo.enabled` | `false` | Abilita il canale Kilo. |
+| `kilo.base_url` | `https://ai-gateway.kilo.ai/api/v1` | Base URL API Kilo (`http`/`https`). |
+| `kilo.api_key` | vuoto | Token bearer opzionale; vuoto = accesso Kilo anonimo. |
+| `kilo.expose_models` | `true` | Elenca i modelli Kilo disponibili in `/v1/models` come `kilo/<id>`. |
+| `kilo.pool_file` | vuoto | Percorso opzionale `pool.json` stile urpool; le entry proxy sane diventano uscite per-egress. |
+| `kilo.pool_refresh_seconds` | `15` | Intervallo di riuso della lettura del pool file. |
+| `kilo.exit_cooldown_seconds` | `60` | Cooldown per un'uscita pool dopo 429 o errore di trasporto. |
+| `kilo.pool_endpoints` | `[]` | URL proxy extra aggiunti allo stesso pool bilanciato. |
+| `kilo.pool_cooled_status` | `false` | Considera usabile per Kilo una entry in cooldown solo per Zen `429`. |
+| `kilo.pool_port_range` | vuoto | Scansione porta/range localhost (es. `18090-18099`) per daemon tunnel con `/health`. |
+| `kilo.report_429_url` | vuoto | Endpoint controller opzionale (es. urpool `/report-429`) per segnalare uscite limitate. |
+| `kilo.fallback` | `false` | Solo parsing/persistenza; non usato (nessun fallback Zen→Kilo). |
+| `kilo.model_map` | `{}` | Solo parsing/persistenza; non usato (nessun remap modello). |
+| `kilo.budget_per_hour` | `180` | Solo parsing/persistenza; non usato come quota locale. |
+
+Quando abilitato, il gateway aggiorna i metadati dei modelli free Kilo da `GET /models` (modelli con `isFree`) e usa una lista statica di fallback se non c'è snapshot dinamico. Senza pool usa i transport proxy configurati del gateway; con pool bilancia tra le uscite e può ruotare/segnalare uscite limitate. Gli stream Chat Kilo possono usare anche le impostazioni di stream-resume. Il canale Kilo (`kilo/`) interpreta `retry.timeout_seconds` come finestra di silenzio (non budget di risposta): annulla solo se l'upstream non produce output per quel periodo. Il silenzio restituisce 504 `upstream_timeout` e non viene trattato come guasto di rotta.
 
 ### Timeout, proxy e affinità
 
@@ -187,6 +212,8 @@ OAuth ha regole separate: una richiesta che seleziona un tier OAuth usa soltanto
 `proxies` accetta `direct`, HTTP, HTTPS, SOCKS5 e SOCKS5H. `proxyfile` aggiunge un proxy per riga non vuota, con percorso relativo alla configurazione; i duplicati sono eliminati e un elenco risolto vuoto equivale ad accesso diretto. I commenti iniziano con `#`, `;` o `//` a inizio riga o dopo spazi. Le credenziali nei relativi URL sono segrete.
 
 Per un endpoint già ruotato dal provider usa `pool+https://proxy.example:8443` o `https://proxy.example:8443#pool`. Ogni tentativo apre una connessione nuova senza riuso keep-alive/HTTP/2, cooldown o esclusione sanitaria dei nodi statici. La rotazione deve essere fornita dal provider. I proxy statici mantengono riuso, stato di salute e associazione alle chiavi. `proxy_bindings` può associare l'impronta di una chiave a un proxy configurato.
+
+Il blocco top-level opzionale `exit_rotation` può chiedere a un controller esterno di ruotare l'uscita dietro un proxy dopo rifiuti legati all'uscita (rate limit / blocco IP free tier). Campi: `url`/`urls` (endpoint controller, `http`/`https`), `min_hits` (default `2`), `window_seconds` (default `30`), `debounce_seconds` (default `15`), `rotate_on_ip_block` (default `true`). Serve per uscite gestite da pool/controller; non rende auto-rotanti i proxy statici.
 
 Un `x-session-id` esplicito determina l'affinità di conversazione. Sono riconosciuti anche gli header OpenCode e i campi di conversazione supportati; in loro assenza il seme deriva dal contenuto iniziale system/user. Gli ID generati sono isolati per chiave locale e durata del processo. Gli ID ufficiali OpenCode validi sono conservati. Usa ID distinti per conversazioni indipendenti e chiavi separate per isolare gli utenti: inizi identici con la stessa chiave possono condividere affinità.
 

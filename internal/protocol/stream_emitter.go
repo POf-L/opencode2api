@@ -198,6 +198,13 @@ func (emitter *bridgeStreamEncoder) emitError(message, errorType string) error {
 		}}); err != nil {
 			return err
 		}
+		stop := emitter.stop
+		if stop == "" {
+			stop = "stop"
+		}
+		if err := emitter.chatChunk(map[string]any{}, chatStop(stop)); err != nil {
+			return err
+		}
 		return emitter.rawSSE("", "[DONE]")
 	}
 }

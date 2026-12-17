@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md)
 
-使用 Go 编写的 OpenCode Zen / Zen Go 网关。客户端调用 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages，网关选择可用上游，并在原生协议不同时转换请求和响应。System One 决策使用独立透传接口。
+使用 Go 编写的 OpenCode Zen / Zen Go 网关，并可选支持 Kilo（`kilo/` 前缀模型）通道。客户端调用 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages，网关选择可用上游，并在原生协议不同时转换请求和响应。System One 决策使用独立透传接口。
 
 管理 WebUI 内嵌于可执行文件，运行时无需 Node.js 或数据库。模型发现、推理、OAuth 和可选 WARP 仍需访问相应上游服务。
 
@@ -167,6 +167,8 @@ Responses 历史中的 assistant reasoning、文本和函数调用会合并为 a
 
 模型发现结合上游目录与 `https://models.opencode.ai/api.json` 的 OpenCode 能力和价格目录，按 Tier 保存原生协议，并通过 `/v1/models` 提供已知的上下文/Token 上限、价格、`native_protocol`、`supported_endpoints` 与 reasoning 信息。价格及弃用元数据每 24 小时刷新，失败保留已有数据；价格元数据不是账单估算或账户余额。
 
+模型按名称路由：裸模型 ID 走正常 Zen/Go 目录解析；`zen/<id>` 是显式 Zen 通道别名（网关会去掉前缀后按裸 ID 正常路由）。`/v1/models` 也会把每个可用 Zen 模型镜像为 `zen/<id>`（`owned_by: "zen"`）。`kilo/<id>` 选择可选的 Kilo 通道（仅手动选择，见下文）；启用 Kilo 暴露时，`/v1/models` 会追加 `kilo/<id>`（`owned_by: "kilo"`）。不带前缀的原有 ID 行为不变。
+
 使用手动 Key 时，明确开启匿名后，符合条件的免费模型可先尝试匿名通道，再按 `prefer` 尝试可用 Key 池；匿名关闭时使用已配置 Key。模型 ID 不区分大小写包含 `free`，或元数据表明未弃用且输入/输出价格均为零，即可判为免费，但不保证上游接受。付费模型需要适当的认证通道。`models.free_only` 同时限制轮转组成员。
 
 模型别名只改变面向客户端的名称。例如 `"models": {"strip_free_suffix": true, "aliases": {"beam-pro": "beam-free"}}` 会把 `beam-free` 发布为 `beam-pro`，并在无冲突时为其他可用模型自动去掉 `-free`。手动别名优先；多个别名指向同一模型时，发现列表使用字典序最小的别名，所有别名均可请求。原始上游 ID 仍可使用，响应也保持该原始名称。Chat、Responses、Anthropic 和 System One 均回显请求别名，包括流式事件的嵌套模型字段。计价、思考强度覆盖、配额与轮转成员仍按上游 ID 处理。
@@ -176,6 +178,29 @@ Responses 历史中的 assistant reasoning、文本和函数调用会合并为 a
 OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认的路由，不因失败改走匿名、手动 Key 或其他 Tier。Go OAuth 授权失败、额度耗尽或返回 429，均不会触发 PAYG 请求。两类通道都能服务同一模型时，明确选择 `prefer: "zen"` 允许使用已连接的 Zen PAYG 通道。
 
 能力目录明确标记 `deprecated` 的模型不再导入该 Tier 的协议与能力，补充文档也不能重新引入。未知模型名返回 404；已知但已无法提供的模型返回 410；只有明确不支持的 SDK 协议才返回 400 协议错误。显式协议覆盖仍属于操作者的路由选择。
+
+### Kilo 通道（可选）
+
+顶层 `kilo` 配置块可启用独立的 Kilo 上游，用于处理 `kilo/<id>` 模型请求。该通道只支持手动选择：Zen 请求不会回退到 Kilo，模型名不会经过 `model_map` 改写，也没有本地 `budget_per_hour` 配额拦截（以 Kilo 自身按出口 IP 的限制为准）。
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `kilo.enabled` | `false` | 启用 Kilo 通道。 |
+| `kilo.base_url` | `https://ai-gateway.kilo.ai/api/v1` | Kilo API 基址（`http`/`https`）。 |
+| `kilo.api_key` | 空 | 可选 Bearer Token；为空表示匿名访问 Kilo。 |
+| `kilo.expose_models` | `true` | 在 `/v1/models` 中以 `kilo/<id>` 暴露可用 Kilo 模型。 |
+| `kilo.pool_file` | 空 | 可选 urpool 风格 `pool.json` 路径；其中健康代理条目会作为独立出口。 |
+| `kilo.pool_refresh_seconds` | `15` | 池文件读取结果复用间隔。 |
+| `kilo.exit_cooldown_seconds` | `60` | 池出口在 429 或传输失败后的冷却时间。 |
+| `kilo.pool_endpoints` | `[]` | 额外代理 URL，加入同一均衡池。 |
+| `kilo.pool_cooled_status` | `false` | 将仅因 Zen `429` 冷却的池条目视为 Kilo 可用。 |
+| `kilo.pool_port_range` | 空 | 本机端口或端口范围扫描（如 `18090-18099`），发现暴露 `/health` 的隧道守护进程。 |
+| `kilo.report_429_url` | 空 | 可选控制器地址（如 urpool `/report-429`），在池出口触发限速时上报。 |
+| `kilo.fallback` | `false` | 仅解析/保存，不参与逻辑（不会自动从 Zen 回退到 Kilo）。 |
+| `kilo.model_map` | `{}` | 仅解析/保存，不参与逻辑（不会自动改写模型名）。 |
+| `kilo.budget_per_hour` | `180` | 仅解析/保存，不作为本地配额限制。 |
+
+启用后，网关会从 Kilo `GET /models` 刷新免费模型元数据（`isFree` 标记的模型）；若暂无动态快照，则回退到内置静态免费模型列表。未配置池时使用网关已配置的代理传输；配置池时会在多个出口间均衡，并可对受限出口做轮换/上报。Kilo Chat 流也可使用已配置的流续传设置。
 
 ### 超时、代理与会话亲和
 
@@ -199,9 +224,13 @@ OAuth 另有规则：请求选择 OAuth 路由后，只使用该 Tier 已确认�
 
 流式续传默认关闭，也不是上游原生断点恢复：它把已送出的部分回答和续写指令放入新的匿名请求。下游响应 ID 与公开模型别名保持不变，仅裁剪短小的精确文本重叠，无法保证措辞一致或完全去重。Token 用量按各段实际报告累加，含重复输入的 Prompt。Key 通道、跨协议、非流式、诊断、多 choice 和非文本流不续传；续传段的工具调用仍原样送出，且禁止进一步续传。每一段仍校验完整 SSE 帧并使用通用错误信息，避免泄露上游错误中的秘密。
 
+Kilo 通道（`kilo/` 前缀模型）把 `retry.timeout_seconds` 当作静默窗口而非回复预算：只有上游连续该秒数没有任何输出时才取消本次尝试，持续产出内容的流会一直跑到自然结束。静默超时返回 504 `upstream_timeout`，且不计为线路故障。
+
 `proxies` 支持 `direct`（双栈）、`direct4`（仅 IPv4）、`direct6`（仅 IPv6）、HTTP、HTTPS、SOCKS5、SOCKS5H URL。双栈沿用 Go 的地址选择与 Happy Eyeballs，不代表 IPv4/IPv6 轮流发送；单栈直连不会回退另一地址族。`proxyfile` 从配置目录相对路径读取，每个非空行一个路由，合并后去重；最终为空时仍使用双栈 `direct`。行首或空白后的 `#`、`;`、`//` 表示注释。代理 URL 中的账号密码属于敏感信息。
 
 供应商负责轮换出口时，可写成 `pool+https://proxy.example:8443` 或 `https://proxy.example:8443#pool`。每次尝试新建连接，不复用 keep-alive/HTTP/2，也不采用静态节点的冷却和健康淘汰。实际出口轮换由供应商提供。静态代理保留连接复用、健康跟踪与 Key 绑定；`proxy_bindings` 可按 Key 指纹绑定已配置代理。
+
+可选顶层 `exit_rotation` 可在出口级拒绝（限速/免费通道 IP 封锁等）后请求外部控制器轮换代理出口。字段：`url`/`urls`（控制器地址，`http`/`https`）、`min_hits`（默认 `2`）、`window_seconds`（默认 `30`）、`debounce_seconds`（默认 `15`）、`rotate_on_ip_block`（默认 `true`）。该功能面向由池/控制器管理的出口，不会让静态代理自动自我轮换。
 
 若要为不同上游 Key 选择直连地址族，先在 `proxies` 或 `proxyfile` 声明路由，再按 Key 指纹绑定：
 

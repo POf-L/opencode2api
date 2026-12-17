@@ -27,27 +27,29 @@ type StreamResumeObserver interface {
 }
 
 type resumeStreamState struct {
-	writer           http.ResponseWriter
-	flusher          http.Flusher
-	model            string
-	modelCaptured    bool
-	responseID       string
-	created          any
-	committed        bool
-	resumable        bool
-	toolSeen         bool
-	partialTooLarge  bool
-	segmentDelivered bool
-	text             strings.Builder
-	reasoning        strings.Builder
-	previousUsage    Usage
-	observer         *streamUsageTracker
-	resumed          bool
-	overlapTail      string
-	pending          []map[string]any
-	pendingBytes     int
-	pendingText      []rune
-	trimPending      bool
+	writer            http.ResponseWriter
+	flusher           http.Flusher
+	model             string
+	modelCaptured     bool
+	responseID        string
+	created           any
+	committed         bool
+	resumable         bool
+	toolSeen          bool
+	partialTooLarge   bool
+	segmentDelivered  bool
+	finishSeen        bool
+	unsupportedReason string
+	text              strings.Builder
+	reasoning         strings.Builder
+	previousUsage     Usage
+	observer          *streamUsageTracker
+	resumed           bool
+	overlapTail       string
+	pending           []map[string]any
+	pendingBytes      int
+	pendingText       []rune
+	trimPending       bool
 }
 
 func ForwardStreamResumable(ctx context.Context, writer http.ResponseWriter, reader io.Reader, protocol Protocol, model string, resumer StreamResumer, maxResumes int) (Usage, bool, error) {
@@ -108,8 +110,13 @@ func ForwardStreamResumable(ctx context.Context, writer http.ResponseWriter, rea
 			reason = "invalid_stream"
 		case observer.error:
 			reason = "upstream_error"
+		case state.finishSeen:
+			reason = "upstream_ended_after_finish"
 		case !state.resumable:
 			reason = "unsupported_stream"
+			if state.unsupportedReason != "" {
+				reason = state.unsupportedReason
+			}
 		case state.toolSeen:
 			reason = "tool_seen"
 		case state.partialTooLarge:
@@ -133,6 +140,21 @@ func ForwardStreamResumable(ctx context.Context, writer http.ResponseWriter, rea
 				return total, reported, resumeErr
 			}
 			reason = "resume_failed"
+		}
+		if state.finishSeen {
+			if observer, ok := resumer.(StreamResumeObserver); ok {
+				observer.ResumeSkipped("finish_seen_missing_done")
+			}
+			closeResumeReader(reader)
+			if !state.committed {
+				writer.Header().Del("X-Accel-Buffering")
+				WriteError(writer, Chat, http.StatusBadGateway, "upstream SSE stream failed", "upstream_error", "")
+				return total, reported, cause
+			}
+			if _, err := state.writer.Write([]byte("data: [DONE]\n\n")); err == nil {
+				state.flusher.Flush()
+			}
+			return total, reported, nil
 		}
 		if observer, ok := resumer.(StreamResumeObserver); ok {
 			observer.ResumeSkipped(reason)
@@ -171,6 +193,9 @@ func (state *resumeStreamState) forward(frame []byte) error {
 		data = value
 		if eventName != "" && eventName != "message" {
 			state.resumable = false
+			if state.unsupportedReason == "" {
+				state.unsupportedReason = "unsupported_sse_event"
+			}
 			if state.resumed {
 				return errors.New("continuation has an unsupported SSE event")
 			}
@@ -197,6 +222,9 @@ func (state *resumeStreamState) forward(frame []byte) error {
 	object := jsonutil.StringAt(payload, "object")
 	if !valid || len(choices) > 1 || len(choices) == 0 && len(jsonutil.MapAt(payload, "usage")) == 0 || jsonutil.StringAt(payload, "type") != "" || object != "" && object != "chat.completion.chunk" {
 		state.resumable = false
+		if state.unsupportedReason == "" {
+			state.unsupportedReason = "unsupported_chat_frame"
+		}
 		if state.resumed {
 			return errors.New("continuation is not a single-choice Chat stream")
 		}
@@ -212,6 +240,7 @@ func (state *resumeStreamState) forward(frame []byte) error {
 		}
 		if !ok || !indexValid {
 			state.resumable = false
+			if state.unsupportedReason == "" { state.unsupportedReason = "unsupported_choice" }
 			if state.resumed {
 				return errors.New("continuation has an unsupported Chat choice")
 			}
@@ -221,6 +250,7 @@ func (state *resumeStreamState) forward(frame []byte) error {
 		if stop, present := choice["finish_reason"]; present && stop != nil {
 			if _, ok := stop.(string); !ok {
 				state.resumable = false
+				if state.unsupportedReason == "" { state.unsupportedReason = "unsupported_finish_reason" }
 				if state.resumed {
 					return errors.New("continuation has an unsupported Chat finish reason")
 				}
@@ -228,9 +258,11 @@ func (state *resumeStreamState) forward(frame []byte) error {
 		}
 		if finished {
 			state.resumable = false
+			state.finishSeen = true
 		}
 		if delta == nil {
 			state.resumable = false
+			if state.unsupportedReason == "" { state.unsupportedReason = "missing_delta" }
 			if state.resumed {
 				return errors.New("continuation has no Chat delta")
 			}
@@ -238,7 +270,7 @@ func (state *resumeStreamState) forward(frame []byte) error {
 		for key, value := range delta {
 			valid := true
 			switch key {
-			case "role", "content", "reasoning", "reasoning_content", "reasoning_signature", "signature":
+			case "role", "content", "refusal", "reasoning", "reasoning_content", "reasoning_signature", "signature":
 				if value != nil {
 					_, valid = value.(string)
 				}
@@ -251,10 +283,16 @@ func (state *resumeStreamState) forward(frame []byte) error {
 					_, valid = value.(map[string]any)
 				}
 			default:
-				valid = false
+				state.resumable = false
+				if state.unsupportedReason == "" { state.unsupportedReason = "unsupported_delta_field:" + key }
+				if state.resumed {
+					return errors.New("continuation has unsupported Chat delta fields")
+				}
+				continue
 			}
 			if !valid {
 				state.resumable = false
+				if state.unsupportedReason == "" { state.unsupportedReason = "unsupported_delta_value:" + key }
 				if state.resumed {
 					return errors.New("continuation has unsupported Chat delta fields")
 				}
@@ -422,3 +460,5 @@ func resumeOverlap(text, tail string) int {
 	}
 	return 0
 }
+
+

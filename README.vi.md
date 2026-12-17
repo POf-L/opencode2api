@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Tiếng Việt](README.vi.md) | [Italiano](README.it.md)
 
-Gateway viết bằng Go cho OpenCode Zen và Zen Go. Client dùng OpenAI Chat Completions, OpenAI Responses hoặc Anthropic Messages; gateway chọn upstream khả dụng và chuyển đổi yêu cầu, phản hồi khi giao thức gốc khác nhau. Quyết định System One dùng endpoint chuyển tiếp riêng.
+Gateway viết bằng Go cho OpenCode Zen và Zen Go, có hỗ trợ kênh Kilo tùy chọn (mô hình `kilo/`). Client dùng OpenAI Chat Completions, OpenAI Responses hoặc Anthropic Messages; gateway chọn upstream khả dụng và chuyển đổi yêu cầu, phản hồi khi giao thức gốc khác nhau. Quyết định System One dùng endpoint chuyển tiếp riêng.
 
 WebUI quản trị được nhúng trong tệp thực thi, không cần Node.js hay cơ sở dữ liệu khi chạy. Khám phá mô hình, suy luận, OAuth và WARP tùy chọn vẫn cần kết nối đến dịch vụ upstream tương ứng.
 
@@ -163,9 +163,34 @@ Bắt đầu từ [config.example.json](config.example.json). Tệp cho phép ch
 
 Khám phá kết hợp danh sách upstream với khả năng và giá OpenCode tại `https://models.opencode.ai/api.json`. Giao thức gốc được lưu riêng theo tier. `/v1/models` cung cấp giới hạn ngữ cảnh/token đã biết, giá, `native_protocol`, `supported_endpoints` và thông tin suy luận. Giá và trạng thái ngừng hỗ trợ cập nhật mỗi 24 giờ; lỗi cập nhật giữ dữ liệu trước đó. Giá không phải số dư hay dự toán hóa đơn.
 
+Định tuyến theo tên model: ID trần dùng phân giải catalog Zen/Go bình thường; `zen/<id>` là bí danh chọn kênh Zen rõ ràng (gateway bỏ tiền tố và định tuyến ID trần). `/v1/models` cũng phản chiếu mỗi model Zen khả dụng thành `zen/<id>` (`owned_by: "zen"`). `kilo/<id>` chọn kênh Kilo tùy chọn (chỉ chọn thủ công; xem bên dưới) và khi bật expose sẽ xuất hiện trong `/v1/models` với `owned_by: "kilo"`. ID không có tiền tố vẫn hoạt động như cũ.
+
 Với key thủ công, mô hình miễn phí đủ điều kiện có thể thử kênh ẩn danh trước nếu chủ động bật, sau đó các tier có key theo `prefer`. Khi tắt ẩn danh, dùng key đã cấu hình. Điều kiện miễn phí là ID chứa `free` không phân biệt hoa thường, hoặc metadata chưa ngừng hỗ trợ có giá input/output bằng không; điều này không bảo đảm upstream chấp nhận. Mô hình trả phí cần tuyến xác thực phù hợp. `models.free_only` cũng lọc thành viên nhóm luân chuyển.
 
 OAuth có quy tắc riêng: yêu cầu đã chọn tier OAuth chỉ dùng tuyến được xác nhận của tier đó, không chuyển sang ẩn danh, key thủ công hay tier khác sau lỗi. Go OAuth không kích hoạt PAYG khi lỗi xác thực, hết hạn mức hoặc 429. Nếu cả hai tier có mô hình, chủ động chọn `prefer: "zen"` cho phép dùng kết nối Zen PAYG.
+
+### Kênh Kilo (tùy chọn)
+
+Khối `kilo` cấp cao nhất bật upstream Kilo riêng cho model yêu cầu dạng `kilo/<id>`. Lane này chỉ chọn thủ công: yêu cầu Zen không tự fallback sang Kilo, tên model không được remap qua `model_map`, và không có giới hạn quota cục bộ `budget_per_hour` (giới hạn theo IP egress của Kilo vẫn áp dụng).
+
+| Trường | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `kilo.enabled` | `false` | Bật kênh Kilo. |
+| `kilo.base_url` | `https://ai-gateway.kilo.ai/api/v1` | Base URL Kilo (`http`/`https`). |
+| `kilo.api_key` | rỗng | Bearer token tùy chọn; rỗng = truy cập Kilo ẩn danh. |
+| `kilo.expose_models` | `true` | Liệt kê model Kilo khả dụng trong `/v1/models` dưới dạng `kilo/<id>`. |
+| `kilo.pool_file` | rỗng | Đường dẫn `pool.json` kiểu urpool; proxy khỏe thành exit theo egress. |
+| `kilo.pool_refresh_seconds` | `15` | Khoảng tái sử dụng dữ liệu đọc pool file. |
+| `kilo.exit_cooldown_seconds` | `60` | Cooldown cho exit pool sau 429 hoặc lỗi transport. |
+| `kilo.pool_endpoints` | `[]` | URL proxy bổ sung vào cùng pool cân bằng. |
+| `kilo.pool_cooled_status` | `false` | Coi entry pool chỉ bị cooldown do Zen `429` là dùng được cho Kilo. |
+| `kilo.pool_port_range` | rỗng | Quét port/range localhost (vd. `18090-18099`) cho tunnel daemon có `/health`. |
+| `kilo.report_429_url` | rỗng | Endpoint controller tùy chọn (vd. urpool `/report-429`) để báo exit bị rate limit. |
+| `kilo.fallback` | `false` | Chỉ parse/lưu; không dùng (không tự fallback Zen→Kilo). |
+| `kilo.model_map` | `{}` | Chỉ parse/lưu; không dùng (không tự remap model). |
+| `kilo.budget_per_hour` | `180` | Chỉ parse/lưu; không dùng làm quota cục bộ. |
+
+Khi bật, gateway làm mới metadata model free của Kilo từ `GET /models` (model có `isFree`) và fallback về danh sách free tĩnh có sẵn khi chưa có snapshot động. Không có pool thì dùng proxy transport đã cấu hình của gateway; có pool thì cân bằng qua các exit và có thể rotate/báo exit bị limit. Stream Chat Kilo cũng có thể dùng cấu hình stream-resume. Kênh Kilo (`kilo/`) dùng `retry.timeout_seconds` như cửa sổ im lặng (không phải ngân sách trả lời): chỉ hủy khi upstream không phát gì trong khoảng đó; stream vẫn tiếp tục nếu còn output. Im lặng trả 504 `upstream_timeout` và không bị tính là lỗi route.
 
 ### Timeout, proxy và gắn kết phiên
 
@@ -187,6 +212,8 @@ OAuth có quy tắc riêng: yêu cầu đã chọn tier OAuth chỉ dùng tuyế
 `proxies` nhận `direct`, HTTP, HTTPS, SOCKS5 và SOCKS5H. `proxyfile` thêm một proxy trên mỗi dòng không trống, đường dẫn tương đối với thư mục cấu hình; loại trùng và dùng trực tiếp nếu danh sách cuối trống. Chú thích bắt đầu bằng `#`, `;`, `//` ở đầu dòng hoặc sau khoảng trắng. Tài khoản/mật khẩu trong URL proxy là bí mật.
 
 Với endpoint do nhà cung cấp tự xoay lối ra, dùng `pool+https://proxy.example:8443` hoặc `https://proxy.example:8443#pool`. Mỗi lần thử mở kết nối mới, không tái sử dụng keep-alive/HTTP/2, không áp dụng thời gian nghỉ hay loại theo sức khỏe như nút tĩnh. Nhà cung cấp phải thực hiện việc xoay. Proxy tĩnh giữ tái sử dụng kết nối, theo dõi sức khỏe và gắn key. `proxy_bindings` gắn dấu vân tay key với proxy đã cấu hình.
+
+`exit_rotation` cấp cao nhất (tùy chọn) có thể yêu cầu controller bên ngoài xoay egress phía sau proxy sau các lỗi gắn với exit (rate limit / chặn IP free tier). Trường: `url`/`urls` (endpoint controller, `http`/`https`), `min_hits` (mặc định `2`), `window_seconds` (mặc định `30`), `debounce_seconds` (mặc định `15`), `rotate_on_ip_block` (mặc định `true`). Tính năng này dành cho exit do pool/controller quản lý; không làm proxy tĩnh tự xoay.
 
 Gửi `x-session-id` để tách hội thoại rõ ràng. Header phiên OpenCode và các trường hội thoại được hỗ trợ cũng có hiệu lực; nếu thiếu, nội dung system/user ban đầu làm hạt giống. ID tự tạo được giới hạn theo key cục bộ và vòng đời tiến trình. ID chính thức OpenCode hợp lệ được giữ nguyên. Dùng ID riêng cho hội thoại độc lập và key riêng để cách ly người dùng: các hội thoại cùng key có mở đầu giống nhau có thể chia sẻ gắn kết.
 

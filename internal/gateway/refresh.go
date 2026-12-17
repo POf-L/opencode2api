@@ -173,8 +173,9 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 	var zen, goModels []string
 	var capabilities modelcatalog.Capabilities
 	var capabilitiesErr error
+	var kiloModels int
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		if g.cfg.ZenOAuth == nil {
@@ -193,6 +194,10 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 		defer cancel()
 		capabilities, capabilitiesErr = g.refreshProtocolCapabilities(capabilityCtx)
 	}()
+	go func() {
+		defer wg.Done()
+		kiloModels = g.refreshKilo(ctx)
+	}()
 	wg.Wait()
 	if ctx.Err() != nil {
 		return
@@ -206,7 +211,7 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 	if g.cfg.ZenOAuth != nil {
 		zen = g.seedOAuthCatalog(&capabilities, config.TierZen)
 	}
-	if zen != nil || goModels != nil {
+	if zen != nil || goModels != nil || kiloModels > 0 {
 		g.catalog.ReplaceWithCapabilities(zen, goModels, capabilities.Protocols, capabilities.Unsupported, capabilities.Metadata, g.oauthTiers()...)
 		g.syncRotation()
 		if ctx.Err() == nil {
@@ -214,8 +219,25 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 				g.logger.Warn("model catalog cache write failed", "component", "models", "event", "catalog_cache_write_failed", "error", err)
 			}
 		}
-		g.logger.Info("model catalog refreshed", "component", "models", "event", "catalog_refreshed", "models", len(g.catalog.List()))
+		g.logger.Info("model catalog refreshed", "component", "models", "event", "catalog_refreshed", "models", len(g.catalog.List()), "kilo_models", kiloModels)
 	}
+}
+
+// refreshKilo refreshes the Kilo anonymous free-model snapshot. It is
+// best-effort: failures keep the previous snapshot/static fallback.
+func (g *Gateway) refreshKilo(ctx context.Context) int {
+	if g.kilo == nil || !g.kilo.cfg.Enabled {
+		return 0
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	count, err := g.kilo.refreshModels(refreshCtx)
+	if err != nil {
+		g.logger.Warn("kilo model refresh failed", "component", "models", "event", "kilo_refresh_failed", "error", err)
+		return 0
+	}
+	g.logger.Info("kilo model catalog refreshed", "component", "models", "event", "kilo_catalog_refreshed", "models", count)
+	return count
 }
 
 // StartModelRefresh refreshes the model catalog at once and then every

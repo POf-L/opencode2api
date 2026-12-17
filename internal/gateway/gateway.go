@@ -561,13 +561,15 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 				meta.Usage, meta.UsageReported = usage, usageReported
 				if err != nil {
 					meta.Outcome = "stream_error"
+					meta.StreamError = err.Error()
 					if wire.ClientCanceled(r.Context(), err) {
 						meta.Outcome = "client_canceled"
 					}
 				}
 			}
 			if err != nil && !errors.Is(err, context.Canceled) {
-				g.logger.Warn("downstream stream ended with an error", "component", "stream", "event", "stream_failed", "request_id", ids.Request, "model", model, "tier", upstreamRoute.Tier, "error", err)
+				keyID, channel, anonymous := requestCredential(requestCtx)
+				g.logger.Warn("downstream stream ended with an error", "component", "stream", "event", "stream_failed", "request_id", ids.Request, "model", model, "tier", upstreamRoute.Tier, "channel", channel, "key_id", keyID, "anonymous", anonymous, "stream_resume_enabled", g.cfg.Retry.StreamResumeEnabled, "stream_resume_max_attempts", g.cfg.Retry.StreamResumeMaxAttempts, "error", err)
 			}
 			return
 		}
